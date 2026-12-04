@@ -1,4 +1,36 @@
-name: E2E self-hosted
+name: E2E self-hosted (R9700 Windows)
+
+# ADAPTED COPY for a fork: upstream ROCm/rocm-cli .github/workflows/e2e-selfhosted.yml
+# (upstream main @ 9a9d72a8, fetched 2026-12-04), cut down to its native-Windows
+# GPU lane and retargeted from the Strix Halo pool (gfx1151 APU) to one
+# Windows 11 VM with an AMD Radeon AI PRO R9700 (gfx1201, RDNA4, 32 GB VRAM,
+# discrete) passed through. No NPU. One runner, so jobs run one at a time.
+#
+# What changed from upstream, and why:
+#   - Triggers: workflow_dispatch + push to main only. No pull_request,
+#     merge_group or release/** (the fork has one runner; a release-branch
+#     push would fan out three sdk_version legs onto it).
+#   - Jobs dropped: e2e-gpu-queue (gfx942 on the shared GPU queue; a fork
+#     cannot dispatch to it), e2e-gpu-strix-ubuntu (Linux), e2e-wsl (WSL2
+#     inside this VM needs nested virtualization, unverified), pr-closed (no
+#     pull_request trigger). e2e-report keeps only the Windows lane and loses
+#     the gfx942 gate step.
+#   - e2e-gpu-strix-windows -> e2e-gpu-r9700-windows: runs-on swapped to
+#     [self-hosted, windows, devlab-dispatch, radeon-r9700]; display name and
+#     report artifact names say R9700; a gfx1201 check (hipInfo from
+#     C:\ROCm\10.1.0\Scripts, step-local PATH) is added after checkout; the
+#     preflight comment describes 32 GB VRAM instead of a 62 GiB GTT aperture.
+#     Timeout (45), env, skip mechanism and every other step are upstream's.
+#   - workflow_dispatch `platform` choices reduced to [all, r9700-windows].
+#   - Scenario selection is unchanged: the suite's own capability probe and
+#     tags (@requires-wsl, @requires-multi-gpu, @requires-docker,
+#     @requires-os:linux, @requires-bare-metal, @nightly, @merge-queue) and
+#     tests/e2e-cucumber/expectations.toml decide what runs on this host.
+#   - Comments inside the kept jobs are upstream's, unchanged unless noted,
+#     and may name upstream jobs this file no longer has.
+#
+# Upstream header follows.
+#
 
 # Self-hosted GPU E2E lanes, split out of ci.yml on purpose. A job queued on an
 # OFFLINE self-hosted runner cannot be cancelled by GitHub, so if it shared
@@ -31,40 +63,14 @@ name: E2E self-hosted
 # renaming a lane is therefore safe.
 
 on:
-  push:
-    # `release/**` (EAI-8761): a release-branch push runs the full self-hosted
-    # matrix automatically, ahead of cutting the `v*` tag that release.yml
-    # builds/publishes from. Deliberately a branch, not a tag pattern like
-    # `v*-rc*` — GitHub tag globs match by prefix, so any `v*`-prefixed RC tag
-    # would ALSO fire release.yml's publish job and auto-publish a real
-    # GitHub release. A branch push carries no such risk (release.yml has no
-    # branch-push trigger).
-    branches: [main, "release/**"]
-  # Mirror ci.yml: run on PRs against ANY base branch so a stacked PR still gets
-  # the GPU lanes. The `serve` gate comes from the pull request's changed files
-  # (see .github/actions/classify-changes), whatever its base branch.
-  pull_request:
-    # `closed` (merge OR close) joins the PR's concurrency group below, so it
-    # supersedes that PR's earlier run. It runs only the no-op `pr-closed` job;
-    # every GPU lane skips because `changes` skips. This frees runners only where
-    # the cancel completes: a job queued for a runner that is not picking it up
-    # (a lane whose runner is busy) may not finish cancelling, so this
-    # does NOT clear such queued runs (the Strix lanes carry no stale-run guard).
-    types: [opened, synchronize, reopened, closed]
-  merge_group:
-    branches: [main]
-    types: [checks_requested]
-  # On-demand GPU E2E without a push/PR. Dispatch against any ref
-  # (`gh workflow run e2e-selfhosted.yml --ref <branch> -f platform=... `) — the
-  # mock lane's dispatch stays on ci.yml; this one covers the self-hosted runners.
+on:
   workflow_dispatch:
     inputs:
       platform:
         description: Which lane(s) to target
         type: choice
         default: all
-        # Each value also selectable on its own; `all` covers every lane below.
-        options: [all, gfx942-queue, strix-ubuntu, strix-windows, strix-wsl]
+        options: [all, r9700-windows]
       name_filter:
         description: "Scenario-name regex (cucumber --name); empty = full suite"
         type: string
@@ -73,6 +79,7 @@ on:
         description: "Include @nightly scenarios (large-model serve, cold install)"
         type: boolean
         default: false
+
 
 concurrency:
   # Own group, namespaced by this workflow so it is DISTINCT from ci.yml's shared
@@ -170,498 +177,11 @@ jobs:
             echo 'pins={}' >> "$GITHUB_OUTPUT"
           fi
 
-  # Exists only to start a run in the PR's concurrency group when the PR is
-  # merged or closed: that run cancels the PR's older run. A GPU job of that run
-  # which is queued for a runner that is not picking it up may not finish
-  # cancelling (observed on queued runs).
-  pr-closed:
-    name: Supersede runs of a closed PR
-    if: github.event_name == 'pull_request' && github.event.action == 'closed'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - run: echo "PR closed; its earlier E2E runs are superseded by this run."
-
-  # The queue lane of a pull request: an MI325X (gfx942) on the shared GPU queue
-  # (docs/nightly-on-the-queue.md). It dispatches queue-pr-run.yml on main with
-  # the PR's branch, waits for that run, and publishes its release-channel report
-  # as `e2e-gpu-report`. The consolidated grid labels that artifact "MI300X" (an
-  # MI325X lane probes as `mi300x`), so the cell reads MI300X though the queue
-  # ran it on an MI325X. The queue run is the pull request's only gfx942 check.
-  # This job runs on a GitHub-hosted runner and holds no queue credential:
-  # dispatching needs `actions: write`, nothing more.
-  #
-  # Only a branch of this repository: a pull request from a fork has no such
-  # branch and its token cannot dispatch, a Dependabot token is read-only, and the
-  # queue only checks out branches of this repository. Besides a same-repository
-  # pull request, the lane runs on a push (`main`, `release/**`) and on a manual
-  # dispatch from a branch (`platform` all or gfx942-queue; `name_filter` and
-  # `include_nightly` do not reach the queue). Not on merge_group: the queue does
-  # not wait for this check, and the lane would hold a merge-queue run for hours.
-  # A push or dispatch run tests the branch as it is when the queue run starts,
-  # so the job first checks that the branch tip is still the commit it was
-  # started for, and skips when a newer commit has moved it: for a push that
-  # commit has a run of its own, and a dispatch from a branch without one simply
-  # ends skipped. The lane runs the queue's release channel once: no
-  # `sdk_version` n-1/n-2 legs, unlike the Strix lanes on a release-branch push.
-  # A run the queue does
-  # not take (too many going, or the nightly's window) fails this job, with the
-  # queue's reason, rather than passing: a missing report is never green.
-  e2e-gpu-queue:
-    name: E2E tests (MI325X, queue)
-    runs-on: ubuntu-24.04 # one LTS: only calls the GitHub API and copies files
-    # The queue run's own limit is 286 min; the dispatch and the download add
-    # 10 min: 296. A GitHub-hosted job ends at 360 min whatever is set here.
-    timeout-minutes: 296
-    needs: [changes]
-    permissions:
-      actions: write
-    # Set when this job skipped itself on purpose (the queue refused for the
-    # nightly window, the lane is switched off, or the branch moved on): a skip,
-    # not a failure. On a pull request the gfx942 check in `e2e-report` still
-    # fails then: a skipped lane is never a pass.
-    outputs:
-      skipped: ${{ steps.queue.outputs.skipped }}
-    # No `always()`: a job that keeps its condition true through a cancellation
-    # is not cancelled, and a superseded push must stop this job from polling.
-    if: >-
-      needs.changes.result == 'success'
-      && needs.changes.outputs.serve == 'true'
-      && github.actor != 'dependabot[bot]'
-      && (
-        (github.event_name == 'pull_request'
-          && github.event.action != 'closed'
-          && github.event.pull_request.head.repo.full_name == github.repository)
-        || (github.event_name == 'push'
-          && github.ref_type == 'branch')
-        || (github.event_name == 'workflow_dispatch'
-          && github.ref_type == 'branch'
-          && (inputs.platform == 'all' || inputs.platform == 'gfx942-queue'))
-      )
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
-      # Empty on a pull request, whose run is superseded by the next push to it;
-      # the commit a push or dispatch run was started for, otherwise.
-      STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}
-      QUEUE_PR_GATE: ${{ vars.QUEUE_PR_GATE }}
-    steps:
-      - name: Run on the queue
-        id: queue
-        run: |
-          set -euo pipefail
-          # The switch for the queue side: the gate does nothing until the
-          # repository variable QUEUE_PR_GATE is `true`, which is set once the queue
-          # side (the runner's allow-list and the pull request run kind) is
-          # deployed. A switched-off lane is a skipped one, and a skipped lane is
-          # never a pass, so while it is off every pull request's gfx942 check
-          # (`gfx942-gate.sh`) is red: the switch records that the queue side is
-          # not yet ready, not that gfx942 is covered some other way.
-          if [ "${QUEUE_PR_GATE:-}" != true ]; then
-            echo "skipped=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::the queue lane is switched off: the repository variable QUEUE_PR_GATE is not true"
-            echo "The queue lane is switched off until the queue side is deployed: set the repository variable QUEUE_PR_GATE to true." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          # The branch name is the PR author's: checked before it goes anywhere.
-          if ! [[ "$HEAD_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]]; then
-            echo "::error::the branch name is not one the queue takes: it must start with a letter, a digit or an underscore, hold only letters, digits and . _ / -, and be at most 200 characters"
-            exit 1
-          fi
-          # A push or dispatch run is for one commit, and the queue tests the
-          # branch as it is when its run starts: a branch that has moved on since
-          # is a skip, said so, because the queue would test the newer commit
-          # (which has a run of its own where this is a push). A tip that cannot
-          # be read is not a skip.
-          if [ -n "${STARTED_FOR_SHA:-}" ]; then
-            tip=$(gh api "repos/${GH_REPO}/git/ref/heads/${HEAD_REF}" --jq .object.sha) || {
-              echo "::error::could not read the tip of ${HEAD_REF}"
-              exit 1
-            }
-            if [ "$tip" != "${STARTED_FOR_SHA}" ]; then
-              echo "skipped=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::${HEAD_REF} has moved on from ${STARTED_FOR_SHA} to ${tip}; the queue lane is left to the newer commit's run"
-              echo "The queue lane did not run: ${HEAD_REF} moved on from ${STARTED_FOR_SHA}, and the queue tests the branch as it is when its run starts." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-          fi
-          # A dispatch runs the workflow as it is on main. The pull request that
-          # adds queue-pr-run.yml cannot dispatch it until it is merged: that is a
-          # skip, said so, not a failure. It is a skip only when the branch itself
-          # carries the file; a file gone from main and from the branch (renamed or
-          # removed) stays red, as does any other error from either check. Drop
-          # this once queue-pr-run.yml is on main.
-          if ! out=$(gh api "repos/${GH_REPO}/contents/.github/workflows/queue-pr-run.yml?ref=main" --jq .name 2>&1); then
-            if [[ "$out" == *"HTTP 404"* ]] &&
-              gh api "repos/${GH_REPO}/contents/.github/workflows/queue-pr-run.yml?ref=${HEAD_REF}" --jq .name > /dev/null 2>&1; then
-              echo "skipped=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::queue-pr-run.yml is not on main yet: the queue lane cannot run"
-              echo "The queue lane does not run: this branch adds queue-pr-run.yml and a dispatch uses main's copy." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            echo "::error::queue-pr-run.yml is not on main, or main could not be checked: ${out}"
-            exit 1
-          fi
-          caller="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh workflow run queue-pr-run.yml --ref main -f "branch=${HEAD_REF}" -f "caller=${caller}"
-          # The run is not listed at once: the step that cancels it looks for it
-          # when this job ends before the id was found, but only after a dispatch.
-          touch "${RUNNER_TEMP}/queue-dispatched"
-
-          # The dispatch does not say which run it started; the run's title names
-          # this job, so look for that.
-          run_id=""
-          for _ in $(seq 1 36); do
-            # A failed call is asked again, not the end of the job.
-            run_id=$(gh run list --workflow queue-pr-run.yml --event workflow_dispatch \
-              --limit 50 --json databaseId,displayTitle |
-              jq -r --arg c "caller ${caller};" '[.[] | select(.displayTitle | contains($c))][0].databaseId // empty') || run_id=""
-            [ -n "$run_id" ] && break
-            sleep 5
-          done
-          if [ -z "$run_id" ]; then
-            echo "::error::the dispatched queue run did not appear within 3 minutes"
-            exit 1
-          fi
-          url="https://github.com/${GH_REPO}/actions/runs/${run_id}"
-          echo "queue run: ${url}"
-          # Kept for the step that cancels the run if this job is.
-          echo "$run_id" > "${RUNNER_TEMP}/queue-run-id"
-          echo "### gfx942 on the queue" >> "$GITHUB_STEP_SUMMARY"
-          echo "Run: ${url}" >> "$GITHUB_STEP_SUMMARY"
-
-          # Polled once a minute, not `gh run watch`, which polls every few
-          # seconds against this job's token. The job's own timeout bounds this,
-          # and a call that fails (a 502, a rate limit) is asked again.
-          failures=0
-          while true; do
-            if status=$(gh run view "$run_id" --json status --jq .status); then
-              failures=0
-            else
-              status=""
-              failures=$((failures + 1))
-              # A run that cannot be read (deleted, a token problem) would
-              # otherwise hold this job to its timeout.
-              if [ "$failures" -ge 10 ]; then
-                echo "::error::could not read the queue run's status ${failures} times in a row"
-                exit 1
-              fi
-            fi
-            [ "$status" = completed ] && break
-            sleep 60
-          done
-          # The run has finished: a failed call is asked again, a few times and
-          # a while apart, so two API errors in a row do not turn a passing run red.
-          conclusion=unknown
-          for attempt in 1 2 3 4 5; do
-            conclusion=$(gh run view "$run_id" --json conclusion --jq .conclusion) && [ -n "$conclusion" ] && break
-            conclusion=unknown
-            sleep $((attempt * 10))
-          done
-          echo "queue run concluded: ${conclusion}"
-
-          # What the run published: the lanes' files, one directory per lane,
-          # each with a directory per channel. Only the MI325X lane's release
-          # channel is the report of this job.
-          mkdir -p queue-results report
-          gh run download "$run_id" --name queue-pr-run-results --dir queue-results ||
-            echo "::warning::the queue run published no results"
-          # The nightly's window is by design, not a fault: the lane is skipped
-          # for this push, said in the summary, and the job ends green with no
-          # report, which the consolidated report reads as skipped. Any other
-          # refusal stays red.
-          if [ -f queue-results/refused.txt ] && [[ "$(head -n 1 queue-results/refused.txt)" == nightly:* ]]; then
-            echo "skipped=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::the queue lane does not run for this push: the nightly window"
-            echo "The queue lane will not run for this push: the queue side keeps its GPUs for the nightly while the nightly's window lasts. Re-run this job once the window has passed." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [ -f queue-results/refused.txt ]; then
-            echo "::error::the queue did not take the run: $(head -n 1 queue-results/refused.txt)"
-            echo "The queue did not take the run: $(head -n 1 queue-results/refused.txt)" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          results=queue-results/mi325x/release/results
-          # The queue side moves its pull request lane from mi300x to mi325x when
-          # it is redeployed, which may come before or after this change: take
-          # the lane it published. Drop the fallback once it runs mi325x.
-          [ -f "${results}/report.json" ] || results=queue-results/mi300x/release/results
-          if [ -f "${results}/report.json" ]; then
-            cp -R "${results}/." report/
-          else
-            echo "::error::the queue run left no MI325X (or, until the queue side moves, MI300X) release report (it ${conclusion}); it may be incomplete, which is capacity, not a failing test"
-            echo "No MI325X (or MI300X) release report: the run ${conclusion}. Incomplete lanes are capacity, not a failing test; see the run above." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          # A failing suite fails the queue run, and the report above shows
-          # which scenarios; the job follows the run's verdict.
-          [ "$conclusion" = success ]
-
-      # A push that supersedes this one cancels the job, and a job that fails
-      # after the dispatch (the run never appeared in the list) ends too; either
-      # would otherwise leave its queue run holding the runner it waits on: cancel
-      # that run too. Cancelling a run that has finished is harmless. The queue
-      # side's lanes are left to their own budgets.
-      - name: Cancel the queue run this job started
-        if: failure() || cancelled()
-        run: |
-          run_id=""
-          [ -f "${RUNNER_TEMP}/queue-run-id" ] && run_id=$(cat "${RUNNER_TEMP}/queue-run-id")
-          # The run was dispatched but its id was not found yet: look for it by the
-          # same title, as long as the main step would have (a run is not listed
-          # at once). Nothing was dispatched without the marker: nothing to look for.
-          if [ -z "$run_id" ] && [ -f "${RUNNER_TEMP}/queue-dispatched" ]; then
-            caller="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            for _ in $(seq 1 36); do
-              run_id=$(gh run list --workflow queue-pr-run.yml --event workflow_dispatch \
-                --limit 50 --json databaseId,displayTitle |
-                jq -r --arg c "caller ${caller};" '[.[] | select(.displayTitle | contains($c))][0].databaseId // empty') || run_id=""
-              [ -n "$run_id" ] && break
-              sleep 5
-            done
-          fi
-          [ -n "$run_id" ] || exit 0
-          gh run cancel "$run_id" || true
-
-      # A report is uploaded whatever the verdict, as the other lanes' are:
-      # a failing run's report is what the consolidated grid is for.
-      - name: Upload E2E report
-        if: always() && hashFiles('report/report.json') != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-report
-          path: report/
-
-  # Second AMD GPU architecture: the Strix Halo (gfx1151) Ubuntu lane. DevLab
-  # Dispatch ephemeral pool, opt-in only via the `devlab-dispatch` label: an
-  # unscoped label such as `amd-gpu` is carried by hosts of more than one
-  # architecture and can silently mis-route a job to the wrong one, and a
-  # mis-routed lane can pass and publish a report under the wrong platform.
-  # These hosts also carry `strix-halo`, but nothing reaches them
-  # without `devlab-dispatch`. A fresh runner is registered per job and
-  # destroyed after, so there is no cross-run disk to protect: no HOME/
-  # CARGO_HOME override (pool hosts have room under the default paths, unlike
-  # the full-partition static host this replaced), though CARGO_TARGET_DIR
-  # still points at RUNNER_WORKSPACE to dodge checkout's `git clean -ffdx`
-  # mid-job. Non-blocking while this hardware is proven out.
-  e2e-gpu-strix-ubuntu:
-    name: E2E tests (Strix Halo, Ubuntu, ${{ matrix.channel }}, ${{ matrix.sdk_version }})
-    # 45min: one collapsed job runs all serves + per-scenario install sdk; the
-    # cap must exceed the run so the job writes platform.json.
-    # Raised from 35 after moving to the pool: RUNNER_WORKSPACE (CARGO_TARGET_DIR,
-    # e2e-shared, the prewarm tree) is cold every job here, unlike the static host
-    # this replaced, and a run took 26m54s against the old 35min cap (run
-    # 34489547654) versus 18-19m on a warm static host — keep the same headroom
-    # ratio the 35 was chosen for.
-    # An include_nightly dispatch also runs the AIM serve scenarios
-    # (serve-26/27/63, @nightly, up to 1200s readiness each on a cold pull) and
-    # the large-model serve, which cannot fit the 45min budget of an ordinary
-    # push run.
-    timeout-minutes: ${{ inputs.include_nightly && 125 || 45 }}
-    runs-on: [self-hosted, linux, devlab-dispatch, strix-halo]
-    needs: [changes]
-    # No build-and-test gate (cross-workflow `needs` is unavailable): the job
-    # builds the rocm binary itself, and this check isn't in the required list
-    # (see the file header), so a broken build here can't block a merge;
-    # ci.yml's required build-and-test / mock e2e remain the authoritative build
-    # gate.
-    # Not on pull_request: a PR gets one Linux GPU target (gfx942, the only
-    # per-PR target where vLLM runs, as `e2e-gpu-queue`) and one Windows
-    # pool (Strix Halo). Not on
-    # merge_group either: over 7 days 35% of its merge-queue jobs (98 of 281) were
-    # cancelled at the 45 min cap, and the queue does not wait for this
-    # non-required check. Still runs on push (main, release/**), dispatch and
-    # nightly (nightly.yml, e2e-gpu-nightly-strix, same pool labels).
-    if: >-
-      always()
-      && needs.changes.result == 'success'
-      && (
-        (github.event_name != 'workflow_dispatch'
-          && github.event_name != 'pull_request'
-          && github.event_name != 'merge_group'
-          && needs.changes.outputs.serve == 'true')
-        || (github.event_name == 'workflow_dispatch'
-          && (inputs.platform == 'all' || inputs.platform == 'strix-ubuntu'))
-      )
-    continue-on-error: false
-    strategy:
-      fail-fast: false
-      matrix:
-        channel: [release, nightly]
-        # ROCMAI-430: the three newest final releases on the release channel's
-        # package indexes (the `changes` job's `sdk_version_matrix` output),
-        # fanned out ONLY on a release-branch push; everywhere else this is the
-        # single-element `current` matrix. Layered alongside the pre-existing
-        # `channel` dimension above, not replacing it — this lane is the only
-        # job with two independent matrix axes.
-        sdk_version: ${{ fromJSON(needs.changes.result == 'skipped' && '["current"]' || needs.changes.outputs.sdk_version_matrix) }}
-        # The nightly channel only carries the latest (pre-)release builds, so
-        # it cannot resolve the n-1/n-2 released versions the matrix pins
-        # (`rocm install sdk` fails with "no mutually compatible TheRock ...
-        # versions"). Those legs are covered by the `release` channel; a no-op
-        # when the matrix is the single-element `current`.
-        exclude:
-          - channel: nightly
-            sdk_version: n-1
-          - channel: nightly
-            sdk_version: n-2
-    env:
-      # GPU lane: the E2E harness fails if its probe finds no usable AMD GPU
-      # or no GPU scenario runs (see tests/e2e-cucumber/README.md).
-      E2E_EXPECT_GPU: "1"
-      E2E_SERVE_TIMEOUT_SECS: "300"
-      # A pool host can be busy with other CI work between GPU preflight and
-      # the TUI checks, so a frame that renders well inside the 30s default on
-      # an idle runner can miss it. Raise the wait budget rather than let that
-      # read as a product failure; a genuine hang still fails, just later.
-      E2E_TUI_TIMEOUT_SECS: "90"
-      # Opt into the platform-adaptive large-model scenario only when the manual
-      # include_nightly input is enabled.
-      E2E_INCLUDE_NIGHTLY: "${{ inputs.include_nightly && '1' || '' }}"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Reclaim the GPU before running: a serve leaked by a killed or
-      # timed-out prior run (its Drop teardown never executed) keeps an engine
-      # process on the card and starves this job's serves. Scoped to E2E-owned
-      # trees: a manual /workload serve is matched only if its command line
-      # also names an E2E root — see the exposure documented in
-      # scripts/reclaim-gpu.sh.
-      - name: Reclaim GPU from stray E2E processes
-        run: bash scripts/reclaim-gpu.sh
-
-      # GPU preflight: bounded wait so a missing/wedged/held GPU fails fast (~90s)
-      # instead of hanging to the job cap. Transient contention (memory still
-      # draining from the reclaim above) self-heals within the ceiling. gfx1151
-      # shares system memory, so the free floor is smaller than the Instinct
-      # card, and it is applied to GTT rather than VRAM whenever the reported
-      # VRAM pool is only a BIOS carveout too small to satisfy it. Against a
-      # whole ~62 GiB GTT aperture an 8 GiB floor trips only past ~54 GiB held
-      # and will not notice a serve holding a few GiB — so a second gate asserts
-      # no leaked E2E engine process survives (#446). The floor is kept, not
-      # replaced: it catches a non-E2E tenant exhausting this shared host, which
-      # no process check can see. See .github/scripts/gpu-preflight.sh.
-      - name: GPU preflight (bounded wait for an available GPU)
-        env:
-          GPU_PREFLIGHT_MIN_FREE_GIB: 8
-        run: |
-          bash .github/scripts/gpu-preflight.sh
-
-      # Pool hosts don't preinstall cargo/rustup; bootstrap ourselves with
-      # --no-modify-path so it never writes to $HOME/.profile (setup-rust-
-      # toolchain doesn't expose that flag). rust-toolchain.toml pins the exact
-      # toolchain, installed on first cargo use. Idempotent.
-      - name: Ensure Rust toolchain
-        run: |
-          if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
-              | sh -s -- -y --no-modify-path --default-toolchain none
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Run E2E tests on Strix Halo
-        run: |
-          export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/e2e-target"
-          export E2E_SHARED_CACHE_DIR="$RUNNER_WORKSPACE/e2e-shared"
-          # Share ONE installed managed runtime across serve/chat scenarios, and
-          # PRE-WARM it in place before the suite. This is not an
-          # optimization — it is REQUIRED for correctness. `install sdk` bakes
-          # ABSOLUTE paths (install_root, python_executable, rocm_sdk.*) into the
-          # runtime manifest. If the first scenario installs into its own isolated
-          # /tmp/rocm-e2e-XXXX data dir and only the registry is shared onward, those
-          # baked paths point at that scenario's temp dir — which is deleted when the
-          # scenario ends. Every later serve then sees `status=unusable (install root
-          # is missing)` and fails (diagnosed on the box 2026-07-15). Installing in
-          # place, directly into the persistent shared dir, keeps the baked paths
-          # valid for all scenarios and for the end-of-run version probe.
-          prewarm="$RUNNER_WORKSPACE/e2e-prewarm-multi-arch-v2"
-          export E2E_SHARED_RUNTIMES_DIR="$prewarm/data/runtimes"
-
-          # Build the rocm and rocmd binaries once; reuse them for pre-warm + suite.
-          #
-          # `--features rocm/e2e-test-hooks` is the *floor* a pre-built binary
-          # must carry, not an exact match for what `cargo xtask e2e` builds
-          # when it builds for itself: xtask also enables
-          # `rocm/e2e-oom-fault-injection`, so its feature set is a strict
-          # superset of this one. `xtask/src/workflow_contract.rs` asserts the
-          # floor for that reason. The suite's deterministic failure seams (e.g.
-          # the scripted Lemonade backend-install failure) are compiled out
-          # without it, so a pre-built binary that omits the feature leaves
-          # those scenarios unable to reach their premise: they then fail as
-          # regressions on whichever lane selects them. Every lane that
-          # pre-builds and exports ROCM_CLI_BINARY must pass it.
-          #
-          # The fault-injection hook is deliberately NOT added here. Scenarios
-          # needing it carry `@requires-oom-fault-injection`, which this lane
-          # cannot satisfy (no `ROCM_E2E_OOM_FAULT_INJECTION=1`, since only xtask
-          # sets it), so they resolve to a reported skip rather than a silent
-          # pass — see docs/testing.md, "The OOM fault-injection capability".
-          cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
-          export ROCM_CLI_BINARY="$CARGO_TARGET_DIR/release/rocm"
-          export ROCM_CLI_ROCMD_BINARY="$CARGO_TARGET_DIR/release/rocmd"
-
-          # Pre-warm once, serially, in place (no mv/symlink), and refresh it when
-          # the channel index has moved on — the tree is a cache, not a one-shot.
-          # `xtask e2e-prewarm` installs when the tree is empty, installs the
-          # newer runtime side-by-side and activates it when the channel index
-          # has moved on, and otherwise reuses what is there. The old guard
-          # tested directory existence only, so it never reinstalled and the
-          # lane froze on the first runtime it ever saw (EAI-8057).
-          HF_HOME="$E2E_SHARED_CACHE_DIR/huggingface" \
-            cargo xtask e2e-prewarm --channel "${MATRIX_CHANNEL}" --prewarm-dir "$prewarm" \
-              --release-label "${MATRIX_SDK_VERSION}"
-
-          # Optional scenario-name filter for a scoped manual dispatch.
-          NAME_FILTER="${GITHUB_EVENT_INPUTS_NAME_FILTER}"
-          if [ -n "$NAME_FILTER" ]; then
-            echo "name filter active: $NAME_FILTER"
-            cargo xtask e2e -- --name "$NAME_FILTER"
-          else
-            cargo xtask e2e
-          fi
-        env:
-          MATRIX_CHANNEL: ${{ matrix.channel }}
-          MATRIX_SDK_VERSION: ${{ matrix.sdk_version }}
-          E2E_RELEASE_PINS: ${{ needs.changes.outputs.sdk_pins }}
-          GITHUB_EVENT_INPUTS_NAME_FILTER: ${{ github.event.inputs.name_filter }}
-
-      # Three mutually-exclusive steps per the `sdk_version` leg (ROCMAI-430),
-      # not one templated `name:`: `xtask::e2e_report`'s static contract test
-      # greps `name: e2e-*` lines literally, so a GH-expression-computed name
-      # would be invisible to it. The `current` leg's name is unchanged from
-      # before the matrix existed, keeping `${{ matrix.channel }}` as the only
-      # templated segment so `without_channel_matrix_segment` still strips it
-      # down to the canonical base name.
-      - name: Upload E2E report (current)
-        if: always() && matrix.sdk_version == 'current'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-strix-ubuntu-${{ matrix.channel }}-report
-          path: tests/e2e-cucumber/results/
-
-      - name: Upload E2E report (n-1)
-        if: always() && matrix.sdk_version == 'n-1'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-strix-ubuntu-${{ matrix.channel }}-n-1-report
-          path: tests/e2e-cucumber/results/
-
-      - name: Upload E2E report (n-2)
-        if: always() && matrix.sdk_version == 'n-2'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-strix-ubuntu-${{ matrix.channel }}-n-2-report
-          path: tests/e2e-cucumber/results/
-
-  # First real Windows GPU coverage: the Strix Halo Windows 11 runner. The
+  # First real Windows GPU coverage: (fork) the R9700 Windows 11 VM. The
   # existing windows-debug/windows-release jobs use GitHub-hosted windows-latest,
   # which has no GPU. Non-blocking so it never gates the PR.
-  e2e-gpu-strix-windows:
-    name: E2E tests (Strix Halo, Windows, ${{ matrix.sdk_version }})
+  e2e-gpu-r9700-windows:
+    name: E2E tests (R9700, Windows, ${{ matrix.sdk_version }})
     # 45min: one collapsed job runs all serves + per-scenario install sdk; the
     # cap must exceed the run so the job writes platform.json.
     # Matches e2e-gpu-strix-ubuntu's raised cap: this lane moved onto the same
@@ -669,7 +189,7 @@ jobs:
     # it should not keep the old warm-host 35min budget the Ubuntu lane also
     # had to raise (a cold run there took 26m54s against that old cap).
     timeout-minutes: 45
-    runs-on: [self-hosted, windows, devlab-dispatch, strix-halo]
+    runs-on: [self-hosted, windows, devlab-dispatch, radeon-r9700]
     needs: [changes]
     strategy:
       fail-fast: false
@@ -683,7 +203,7 @@ jobs:
         (github.event_name != 'workflow_dispatch'
           && needs.changes.outputs.serve == 'true')
         || (github.event_name == 'workflow_dispatch'
-          && (inputs.platform == 'all' || inputs.platform == 'strix-windows'))
+          && (inputs.platform == 'all' || inputs.platform == 'r9700-windows'))
       )
     continue-on-error: false
     env:
@@ -708,6 +228,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # R9700 fork addition: a mis-route guard. Upstream relies on the
+      # `strix-halo` label alone; here the job must not pass on a runner that
+      # is not the gfx1201 card. hipInfo comes from the machine's own ROCm
+      # 10.1.0 install; its Scripts dir is put on PATH for THIS STEP ONLY so the
+      # suite below sees the runner's own PATH, as upstream's lane does.
+      - name: Confirm the runner's GPU is gfx1201
+        shell: powershell
+        run: |
+          $env:PATH = "C:\ROCm\10.1.0\Scripts;$env:PATH"
+          if (-not (Get-Command hipInfo -ErrorAction SilentlyContinue)) {
+            Write-Host "::error::hipInfo not found under C:\ROCm\10.1.0\Scripts"
+            exit 1
+          }
+          $info = (hipInfo 2>&1 | Out-String)
+          Write-Host $info
+          if ($info -notmatch 'gfx1201') {
+            Write-Host "::error::this runner's GPU is not gfx1201; refusing to report results under the R9700 lane"
+            exit 1
+          }
 
       # setup-rust-toolchain runs an internal bash script, which this Windows
       # runner lacks (bash: command not found). Bootstrap rustup with the
@@ -758,9 +298,12 @@ jobs:
       # jobs and fail only after the ceiling.
       #
       # WHAT THIS DOES NOT CATCH, and the Linux lanes now do. This is a
-      # free-memory floor ONLY. A fixed 8 GiB against a whole ~62 GiB gfx1151
-      # aperture trips only past ~54 GiB held, so a leftover llama-server
-      # holding 10-20 GiB clears it — the gap #446 was opened about. The bash
+      # free-memory floor ONLY. A fixed 8 GiB against the 32 GiB of VRAM on the
+      # gfx1201 card trips only past ~24 GiB held, so a leftover llama-server
+      # holding 10-20 GiB clears it — the gap #446 was opened about.
+      # (R9700 fork note: the card is discrete, so the VRAM branch below
+      # applies and the APU/GTT branch is never taken. Whether rocm-smi is on
+      # this runner's PATH is unverified; if it is not, the step logs and skips.) The bash
       # lanes close it by asserting no leaked E2E engine process survives
       # (`reclaim-gpu.sh --assert-clear`); native Windows has no bash to run
       # that with, so this copy keeps memory-only semantics. A PowerShell
@@ -919,7 +462,7 @@ jobs:
             "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
           }
 
-      - name: Run E2E tests on Strix Halo Windows
+      - name: Run E2E tests on R9700 Windows
         shell: powershell
         run: |
           # Share ONE installed managed runtime across serve/chat scenarios, and
@@ -983,658 +526,23 @@ jobs:
         if: always() && matrix.sdk_version == 'current'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-gpu-strix-windows-report
+          name: e2e-gpu-r9700-windows-report
           path: tests/e2e-cucumber/results/
 
       - name: Upload E2E report (n-1)
         if: always() && matrix.sdk_version == 'n-1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-gpu-strix-windows-n-1-report
+          name: e2e-gpu-r9700-windows-n-1-report
           path: tests/e2e-cucumber/results/
 
       - name: Upload E2E report (n-2)
         if: always() && matrix.sdk_version == 'n-2'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-gpu-strix-windows-n-2-report
+          name: e2e-gpu-r9700-windows-n-2-report
           path: tests/e2e-cucumber/results/
 
-  # WSL2 coverage on real hardware: an Ubuntu-24.04 distro installed fresh
-  # inside WSL2 on a DevLab Dispatch pool Windows host — the SAME pool
-  # `e2e-gpu-strix-windows` already uses, not a separate `wsl`-labeled runner.
-  # #377 kept this lane on a static host because a `wsl`-labeled dispatch to
-  # the pool sat queued with zero pickup; #387's spike then proved the pool's
-  # plain Windows hosts support WSL2 installed on demand (no reboot needed, no
-  # Session 0 blocking, `/dev/dxg` present). The pool maintainer confirmed:
-  # WSL2 works on these hosts; pin `--id Microsoft.WSL` in the install step so
-  # a failed install can't report green; expect ~5min/job for distro install
-  # since distros are unregistered between jobs by design; static TA runners
-  # are not needed for WSL coverage. Same suite as every other platform —
-  # scenarios the host cannot satisfy resolve to skip from the capability
-  # probe, so nothing is filtered out here.
-  # This host is a WSL host, so the @requires-wsl scenarios whose other needs it
-  # meets run here; nightly.yml's e2e-wsl-nightly runs them too.
-  e2e-wsl:
-    name: E2E tests (Strix Halo, WSL2, ${{ matrix.sdk_version }})
-    # 120min: like the native pool lanes, every job here is cold (fresh distro,
-    # fresh build, fresh prewarm) — plus the ~5min/job distro-install overhead
-    # the pool maintainer flagged. Conservative starting budget; tune down once
-    # a real dispatch shows the actual wall-clock, the same way
-    # e2e-gpu-strix-ubuntu's cap was set from a measured run rather than
-    # guessed up front. A manual include_nightly dispatch's 2400s large-model
-    # scenario still fits inside this.
-    timeout-minutes: 120
-    runs-on: [self-hosted, windows, devlab-dispatch, strix-halo]
-    needs: [changes]
-    strategy:
-      fail-fast: false
-      matrix:
-        sdk_version: ${{ fromJSON(needs.changes.result == 'skipped' && '["current"]' || needs.changes.outputs.sdk_version_matrix) }}
-    # See `e2e-gpu-strix-ubuntu`: no build-and-test gate (cross-workflow); strix-wsl. Gated on
-    # `serve` like the sibling lanes rather than on the classify-changes
-    # action's broader `heavy` category: the consolidated report gates on
-    # `serve` too, so a change that matches `heavy` but not `serve`
-    # would otherwise run this lane and then discard its artifact unreported.
-    if: >-
-      always()
-      && needs.changes.result == 'success'
-      && (
-        (github.event_name != 'workflow_dispatch'
-          && needs.changes.outputs.serve == 'true')
-        || (github.event_name == 'workflow_dispatch'
-          && (inputs.platform == 'all' || inputs.platform == 'strix-wsl'))
-      )
-    continue-on-error: false
-    env:
-      # Declared GPU-less on purpose: the distro is left without ROCm's WSL
-      # driver bridge (see the "NO librocdxg provisioning step" note below), so
-      # the probe finds no usable GPU and @requires-gpu scenarios are not
-      # applicable. The harness reports that rather than failing on it; set "1"
-      # here if this lane ever provisions a GPU. Forwarded into the guest via
-      # WSLENV in the run step.
-      E2E_EXPECT_GPU: "0"
-      # wsl.exe emits UTF-16 by default; without this its own error/status text
-      # comes back mangled ("T h e   f i l e   c a n n o t ...") when captured
-      # through PowerShell, which is exactly what a genuine wsl.exe error looks
-      # like without it. Matches the ubuntu/WSL composite action's own env.
-      WSL_UTF8: "1"
-      E2E_SERVE_TIMEOUT_SECS: "300"
-      # WSL2's virtualization overhead can make a TUI frame that renders well
-      # inside the 30s default on native hardware miss it here. Raise the wait
-      # budget rather than let that read as a product failure; a genuine hang
-      # still fails, just later.
-      E2E_TUI_TIMEOUT_SECS: "90"
-      # Match the other hardware lanes: opt into the platform-adaptive
-      # large-model scenario only when the manual include_nightly input is on.
-      E2E_INCLUDE_NIGHTLY: "${{ inputs.include_nightly && '1' || '' }}"
-      # Heavy @merge-queue serves run only in the merge queue.
-      E2E_MERGE_QUEUE: "${{ github.event_name == 'merge_group' && '1' || '' }}"
-      # apps/rocm/build.rs falls back to GitHub's own GITHUB_HEAD_REF/
-      # GITHUB_REF_NAME when this isn't set, but those never reach the WSL
-      # guest's cargo build (wsl.exe doesn't share the calling process's
-      # environment, and the guest's own checkout is a detached-HEAD clone by
-      # SHA -- see the "Clone checkout" step). Same fix release.yml/nightly.yml
-      # already use for their own container/docker builds.
-      ROCM_CLI_RELEASE_REF: "${{ github.head_ref || github.ref_name }}"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # `--id Microsoft.WSL --exact`, not the fuzzy `--name` match the
-      # `ubuntu/WSL` composite action's own install step uses (with its own
-      # `continue-on-error: true`) — that combination is exactly the "green
-      # over a failing step" the pool maintainer flagged. No
-      # continue-on-error here: a real install failure must fail this step —
-      # except winget's own well-known quirk where `install` on an
-      # already-installed-and-up-to-date package auto-retries as an upgrade
-      # and returns APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE
-      # (0x8A15002B) instead of success (observed on run 34829625888, where
-      # the pool image already carries Microsoft.WSL). That specific code
-      # means "already present," which is exactly what this step wants; any
-      # other non-zero code still fails it.
-      - name: Install WSL (pinned Microsoft.WSL)
-        shell: powershell
-        run: |
-          winget install --id Microsoft.WSL --exact --silent `
-            --accept-package-agreements --accept-source-agreements
-          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne -1978335189) {
-            Write-Host "::error::winget install --id Microsoft.WSL failed with exit code $LASTEXITCODE"
-            exit $LASTEXITCODE
-          }
-          # GitHub's own PowerShell step wrapper fails the step on ANY non-zero
-          # $LASTEXITCODE left over at script end, regardless of whether our
-          # own `if` above already decided to tolerate it (observed on run
-          # 34831206409: the already-installed code above was correctly
-          # skipped, and the step still failed). Force it back to zero.
-          exit 0
-
-      - name: Install Ubuntu-24.04 distro
-        shell: powershell
-        run: |
-          # Best-effort: the pool already unregisters distros between jobs by
-          # design (confirmed by its maintainer), but a stale registration
-          # left by an image bake or a future policy change should not block
-          # a fresh install. `--shutdown` first, matching the ubuntu/WSL
-          # composite action: unregistering without it can hit wsl.exe's
-          # "the file cannot be accessed by the system" against a VM that is
-          # still mid-startup (observed on run 34829015535).
-          #
-          # `--shutdown` tears down every WSL VM on the host, not just this
-          # job's -- safe only because the pool hands out one fresh, exclusive
-          # host per job (see "a fresh runner is registered per job" in
-          # docs/ci-hardware-testing.md). If the pool ever starts packing
-          # concurrent jobs onto a shared host, this needs to scope down to
-          # `wsl --terminate Ubuntu-24.04` instead.
-          wsl --shutdown
-          wsl --unregister Ubuntu-24.04 2>$null | Out-Null
-          wsl --install Ubuntu-24.04 --web-download --no-launch
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::wsl --install Ubuntu-24.04 failed with exit code $LASTEXITCODE"
-            exit $LASTEXITCODE
-          }
-          wsl -d Ubuntu-24.04 -u root -- echo ok
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::distro did not come up after install"
-            exit $LASTEXITCODE
-          }
-
-      # Fail fast and loudly if this job ever lands on a native Linux runner
-      # (or the distro above never really came up): every WSL-tagged scenario
-      # would silently resolve to skip instead. Bash body executed inside the
-      # guest via stdin — `bash -eo pipefail` mirrors the `-eo pipefail`
-      # GitHub's own default bash shell applies to a plain `run:` step, since
-      # invoking through `wsl.exe` opts out of that default.
-      - name: Verify the host really is WSL2
-        shell: powershell
-        run: |
-          # See .github/scripts/Invoke-WslBash.ps1 for why this goes through a
-          # temp file rather than a pipe (observed BOM/stringification bugs on
-          # runs 34832369689, 35849756082, 35861448351).
-          & "$env:GITHUB_WORKSPACE\.github\scripts\Invoke-WslBash.ps1" -PipeFail -Script @'
-          proc_version=$(cat /proc/version 2>/dev/null || true)
-          if [ ! -e /dev/dxg ] \
-            && [ -z "${WSL_DISTRO_NAME+x}" ] \
-            && ! printf '%s\n' "$proc_version" | grep -qiE 'microsoft|wsl'; then
-            echo "::error::runner is not a WSL host: $(uname -r)"
-            exit 1
-          fi
-          printf 'WSL kernel: %s\n' "$(uname -r)"
-          '@
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # cucumber measures every scenario's duration with `SystemTime` rather than
-      # a monotonic clock, and panics outright when the subtraction underflows
-      # (`writer/junit.rs:433`, `writer/json.rs:218`/`:284`). So a wall clock that
-      # steps BACKWARDS by any amount between a scenario's start and finish kills
-      # the whole run — and because the panic is raised inside the writer, it lands
-      # in the window where cucumber has swapped the panic hook for an empty one,
-      # so the job dies mid-suite reporting nothing at all. That is what this lane
-      # has been doing on most runs; the message was only recovered once the
-      # harness started catching the panic at the run boundary (#445):
-      #
-      #   failed to compute duration between SystemTime { tv_sec: 1790582151 } and
-      #   SystemTime { tv_sec: 1790582185 }: second time provided was later than self
-      #
-      # i.e. the scenario "finished" 33s before it started. Nothing else in the
-      # matrix sees this because nothing else runs in a freshly booted guest whose
-      # clock is still being corrected underneath it.
-      #
-      # Land the correction up front, while nothing is timing anything, and then
-      # stop the clock being stepped again for the rest of the job. Both sides are
-      # touched because either can be the one that moves: the guest tracks the
-      # Windows host's clock, so a host-side correction lands in the guest too.
-      # Every command is best-effort — this is a hazard to reduce, not a
-      # precondition to enforce, and a lane that cannot settle its clock should
-      # still run and fail with a real diagnosis.
-      #
-      # nightly.yml's `e2e-wsl-nightly` carries a copy of this step, kept in sync
-      # by hand until the lanes are deduplicated (#294);
-      # `both_wsl_lanes_settle_the_clock_before_running_the_suite` in
-      # xtask/src/workflow_contract.rs fails if either copy goes missing, moves
-      # after the suite, or drifts from the other.
-      - name: Settle the clock before anything times a scenario
-        shell: powershell
-        run: |
-          # `shell: powershell` runs with $ErrorActionPreference = 'Stop', under
-          # which a native command's stderr becomes a terminating error. `w32tm`
-          # writes there routinely on a machine with no configured time source, so
-          # relax the preference rather than let a best-effort probe abort the
-          # step. Under 'Continue', neither a native command's exit code nor its
-          # stderr can fail this step; their raw output still reaches the log.
-          #
-          # That preference does NOT cover everything, which is why the calls below
-          # are inside a try as well. It governs errors raised by a command that
-          # ran -- not command *resolution*: an unresolvable `w32tm` raises
-          # CommandNotFoundException, which is catchable whatever the preference is
-          # set to. Wrapping makes the step's "never fails the lane" promise
-          # unconditional instead of resting on which statement happens to
-          # terminate.
-          $ErrorActionPreference = 'Continue'
-
-          try {
-            # Host first, and deliberately not concurrently with the guest below:
-            # in WSL2 the guest clock tracks the host, so settling the host is what
-            # gives the guest's own sync an already-correct reference to land on.
-            # Note this pins only the guest side for the rest of the job; the host
-            # keeps its time service running, so a later host-side correction can
-            # still propagate inward. Stopping a service on a shared runner is a
-            # bigger hammer than this hazard warrants.
-            Write-Host "host time before: $((Get-Date).ToUniversalTime().ToString('o'))"
-            & w32tm /resync /force
-            & w32tm /query /status
-            Write-Host "host time after:  $((Get-Date).ToUniversalTime().ToString('o'))"
-
-            # See .github/scripts/Invoke-WslBash.ps1. No -PipeFail: the guest script
-            # below is a sequence of probes that must each be allowed to fail.
-            & "$env:GITHUB_WORKSPACE\.github\scripts\Invoke-WslBash.ps1" -Script @'
-          printf 'guest time before: %s\n' "$(date -u +%FT%T.%NZ)"
-          if command -v timedatectl >/dev/null 2>&1 && timedatectl show >/dev/null 2>&1; then
-            timedatectl show -p NTP -p NTPSynchronized -p TimeUSec || true
-            # Wait for the client to report a completed sync before switching it
-            # off: an unsynchronised clock means a correction is still owed, and
-            # it must land here -- while nothing is timing a scenario -- rather
-            # than arriving mid-suite. Already-synchronised returns immediately,
-            # since then nothing is pending.
-            # 30s: comfortably past a first NTP exchange on a reachable source,
-            # and the whole budget is only spent by a guest that has none -- in
-            # which case nothing was going to step it anyway, so burning it once
-            # per job is cheaper than a correction landing mid-suite.
-            timedatectl set-ntp true 2>/dev/null || true
-            for _ in $(seq 1 30); do
-              [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ] && break
-              sleep 1
-            done
-            # Then take the stepper out of the picture for the rest of the job.
-            timedatectl set-ntp false 2>/dev/null || true
-            timedatectl show -p NTP -p NTPSynchronized || true
-          else
-            # No systemd in this guest: there is no in-guest NTP client to settle,
-            # so any step the suite sees came from the host. Say so -- the next
-            # failure is read against this line.
-            echo "timedatectl unavailable; no in-guest NTP client to settle"
-          fi
-          printf 'guest time after:  %s\n' "$(date -u +%FT%T.%NZ)"
-          '@
-          } catch {
-            Write-Host "guest clock probe did not run: $_"
-          }
-          # Best-effort by design: never fail the lane on a clock it could not settle.
-          exit 0
-
-      # A freshly installed distro has none of this; install unconditionally
-      # (idempotent) rather than gating on passwordless sudo like the old
-      # static-host step did — this guest always runs as root. `sudo` itself
-      # is included because `rocm install driver` emits a hard `command -v
-      # sudo` precondition into its WSL plan even when the caller is already
-      # root, and the @requires-wsl driver scenarios render that plan.
-      #
-      # `apt-get update` is retried: every job starts a fresh guest against the
-      # public Ubuntu archive, and while a mirror is mid-sync it serves index
-      # files that disagree with its Release file ("File has unexpected size
-      # ... Mirror sync in progress?"). apt-get then exits non-zero and the
-      # whole lane fails before building anything. The sync settles within
-      # minutes, so a few spaced attempts ride it out.
-      - name: Ensure native build deps
-        shell: powershell
-        run: |
-          # See .github/scripts/Invoke-WslBash.ps1.
-          & "$env:GITHUB_WORKSPACE\.github\scripts\Invoke-WslBash.ps1" -PipeFail -Script @'
-          for attempt in 1 2 3 4; do
-            if apt-get update; then
-              break
-            fi
-            if [ "$attempt" -eq 4 ]; then
-              echo "apt-get update failed after $attempt attempts" >&2
-              exit 1
-            fi
-            echo "apt-get update failed (attempt $attempt); retrying in 60s"
-            sleep 60
-          done
-          apt-get install -y --no-install-recommends \
-            pkg-config build-essential libcap-dev git ca-certificates curl sudo
-          '@
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # Building against the /mnt/<drive> DrvFs mount directly is a well-known
-      # major slowdown for compilation workloads under WSL2; clone the exact
-      # checked-out commit into the guest's native ext4 filesystem so cargo
-      # isn't paying that tax for the whole suite.
-      - name: Clone checkout into the WSL guest's native filesystem
-        shell: powershell
-        run: |
-          # See .github/scripts/Invoke-WslBash.ps1.
-          $sha = (git -C $env:GITHUB_WORKSPACE rev-parse HEAD).Trim()
-          # wslpath strips backslashes from Windows path args regardless of
-          # quoting on this pool (see Invoke-WslBash.ps1); build /mnt/<drive> by hand.
-          $wsDrive = $env:GITHUB_WORKSPACE.Substring(0, 1).ToLower()
-          $winPath = "/mnt/$wsDrive" + $env:GITHUB_WORKSPACE.Substring(2).Replace('\', '/')
-          $script = @"
-          set -eo pipefail
-          rm -rf /root/work
-          mkdir -p /root/work
-          git clone --local '$winPath' /root/work/rocm-cli
-          cd /root/work/rocm-cli
-          git checkout --quiet '$sha'
-          "@
-          & "$env:GITHUB_WORKSPACE\.github\scripts\Invoke-WslBash.ps1" -Script $script
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # NO librocdxg provisioning step here, deliberately. The lane used to run
-      # `scripts/wsl_setup_rocdxg.sh`; installing ROCDXG is now the CLI's own
-      # job (`rocm install driver`), and the @requires-wsl driver scenarios
-      # assert on the plan it produces. A lane that pre-installed ROCDXG would
-      # hand those scenarios a host that is already in the state the command
-      # under test exists to reach. The price is that @requires-gpu scenarios
-      # skip here: under WSL the probe also needs `rocm examine` to report
-      # `wsl_rocdxg_ready`, which a bare distro never does (`host_has_usable_gpu`
-      # in tests/e2e-cucumber/src/capability.rs). If this lane
-      # ever needs a real GPU, provision it through the CLI as a separate,
-      # explicitly-not-under-test step rather than restoring the old script,
-      # and flip the job's E2E_EXPECT_GPU to "1".
-
-      # GPU preflight, bounded like the native lanes — but ADVISORY here. GPU
-      # access under WSL is exactly what this lane is proving out, so an absent
-      # rocm-smi is a reported condition, not a job failure: the lane declares
-      # E2E_EXPECT_GPU=0, so the harness reports @requires-gpu scenarios as not
-      # applicable instead of failing on them, and the rest still runs. A
-      # GPU that IS present but stays held fails the job, since that would
-      # corrupt the serve scenarios' results — though "held" means less here
-      # than on the native lanes: this body keeps only the free-memory floor and
-      # does not run `reclaim-gpu.sh --assert-clear`, so a serve holding a few
-      # GiB of a whole GTT aperture clears it. The script is not invoked because
-      # this body runs inside the WSL distro through Invoke-WslBash.ps1, where
-      # the repo checkout is not at a path this step can assume. See #446;
-      # closing it is follow-up work, with the equivalent Windows gap.
-      # `rocm-smi` itself isn't
-      # installed by any step above (the maintainer's ask covered `/dev/dxg` +
-      # `librocdxg.so`, not a full ROCm apt stack), so this step is expected to
-      # warn-and-skip rather than report a real reading — a deliberate scope
-      # cut, not an oversight.
-      - name: GPU preflight (advisory bounded wait)
-        shell: powershell
-        run: |
-          # See .github/scripts/Invoke-WslBash.ps1.
-          & "$env:GITHUB_WORKSPACE\.github\scripts\Invoke-WslBash.ps1" -Script @'
-          MIN_FREE_GIB="${GPU_PREFLIGHT_MIN_FREE_GIB:-8}"
-          CEILING_SECS="${GPU_PREFLIGHT_CEILING_SECS:-90}"
-          if ! command -v rocm-smi >/dev/null 2>&1; then
-            echo "::warning::rocm-smi not found in this WSL distro — expected on this lane (E2E_EXPECT_GPU=0); @requires-gpu scenarios are not applicable"
-            exit 0
-          fi
-          min_free=$(( MIN_FREE_GIB * 1024 * 1024 * 1024 ))
-          deadline=$(( SECONDS + CEILING_SECS ))
-          # See the native Ubuntu lane for why the floor moves to GTT when the
-          # VRAM pool is only a BIOS carveout, why `field` anchors on `(B)`, and
-          # why a zero total is treated as a failed reading.
-          field() { printf '%s\n' "$out" | grep -iE "$1 \(B\):" | sed 's/.*: *//' | grep -oE '[0-9]+' | tail -1 || true; }
-          saw_vram=0
-          # `unmeasurable` carries the last COMPLETED measurement, deliberately:
-          # a tick that ends in an early `continue` learned nothing and must not
-          # overwrite it. Every path that could conclude "a serve is holding the
-          # GPU" clears it first, so a held GPU still fails this lane. Clearing
-          # it per tick instead would let one flaky rocm-smi call on the final
-          # tick turn an unmeasurable host into a hard "a serve is likely still
-          # holding the GPU" — the report this whole step exists to stop.
-          unmeasurable=0
-          shown=0
-          pool=VRAM
-          # See the native Ubuntu lane for both memos.
-          combined=1
-          gtt_absent=0
-          # Check the deadline only after a poll, never before the first one.
-          # $SECONDS counts whole wall-clock seconds, so a short ceiling can
-          # lapse before the loop is entered, and the verdict below would then
-          # describe a reading that was never taken.
-          first_poll=1
-          while [ "$first_poll" -eq 1 ] || [ "$SECONDS" -lt "$deadline" ]; do
-            first_poll=0
-            out=""
-            rc=0
-            if [ "$combined" -eq 1 ]; then
-              out=$(timeout 15 rocm-smi --showmeminfo vram gtt 2>/dev/null) || rc=$?
-              if [ "$rc" -ne 0 ] || ! printf '%s\n' "$out" | grep -qi 'VRAM Total Memory (B):'; then
-                out=""
-                [ "$rc" -eq 124 ] || combined=0
-              fi
-            fi
-            if [ -z "$out" ]; then
-              out=$(timeout 15 rocm-smi --showmeminfo vram 2>/dev/null) || { sleep 5; continue; }
-            fi
-            total=$(field 'VRAM Total Memory')
-            used=$(field 'VRAM Total Used Memory')
-            gtt_total=$(field 'GTT Total Memory')
-            gtt_used=$(field 'GTT Total Used Memory')
-            if [ -z "$total" ] || [ -z "$used" ]; then
-              sleep 5; continue
-            fi
-            if [ "$total" -le 0 ]; then
-              # A zero total is a failed reading, not a carveout (see the native
-              # Ubuntu lane). Advisory here, so it stays a non-reading.
-              sleep 5; continue
-            fi
-            saw_vram=1
-            if [ "$shown" -eq 0 ]; then
-              echo "rocm-smi pools (used/total bytes): VRAM ${used}/${total}, GTT ${gtt_used:-n/a}/${gtt_total:-n/a}"
-              shown=1
-            fi
-            pool=VRAM
-            if [ "$total" -lt "$min_free" ]; then
-              if [ "$gtt_absent" -eq 0 ] && { [ -z "$gtt_total" ] || [ -z "$gtt_used" ]; }; then
-                # See the native lane: the two-pool form may have been rejected,
-                # so ask for GTT alone before calling the pool unmeasurable. A
-                # failed query and a host without the pool both warn here, so
-                # they need no separate message — only the memo tells them
-                # apart, and a failure must not earn one.
-                rc=0
-                out=$(timeout 15 rocm-smi --showmeminfo gtt 2>/dev/null) || rc=$?
-                gtt_total=$(field 'GTT Total Memory')
-                gtt_used=$(field 'GTT Total Used Memory')
-                if [ -n "$gtt_total" ] && [ -n "$gtt_used" ]; then
-                  echo "rocm-smi GTT pool (separate query): ${gtt_used}/${gtt_total}"
-                elif [ "$rc" -eq 0 ]; then
-                  gtt_absent=1
-                fi
-              fi
-              if [ -z "$gtt_total" ] || [ -z "$gtt_used" ]; then
-                unmeasurable=1
-                sleep 5; continue
-              fi
-              # A zero total is a failed reading on this pool too. Advisory
-              # here, so it joins the unmeasurable set rather than hard-failing
-              # the one lane specified never to fail on a host it cannot read.
-              if [ "$gtt_total" -le 0 ]; then
-                unmeasurable=1
-                sleep 5; continue
-              fi
-              pool=GTT; total="$gtt_total"; used="$gtt_used"
-            fi
-            unmeasurable=0
-            free=$(( total - used ))
-            if [ "$free" -ge "$min_free" ]; then
-              echo "GPU ready: $(( free / 1024 / 1024 / 1024 )) GiB ${pool} free (>= ${MIN_FREE_GIB} GiB)."
-              exit 0
-            fi
-            echo "waiting: $(( free / 1024 / 1024 / 1024 )) GiB ${pool} free (< ${MIN_FREE_GIB} GiB)…"
-            sleep 5
-          done
-          if [ "$saw_vram" -eq 0 ]; then
-            echo "::warning::rocm-smi reported no VRAM figures under WSL — this lane declares no GPU (E2E_EXPECT_GPU=0); @requires-gpu scenarios are not applicable"
-            exit 0
-          fi
-          if [ "$unmeasurable" -eq 1 ]; then
-            # Advisory lane: an unmeasurable pool is a reported condition, not a
-            # held GPU. Failing here would claim a leftover serve we never saw.
-            echo "::warning::rocm-smi reported a VRAM pool under the ${MIN_FREE_GIB} GiB floor and no usable GTT pool — the free-memory floor could not be applied under WSL"
-            exit 0
-          fi
-          echo "::error::GPU preflight failed after ${CEILING_SECS}s: ${pool} never dropped below the floor — a serve is likely still holding the GPU"
-          # Name what is holding the card instead of leaving the next reader to
-          # reconstruct it: --report-holders prints per-process VRAM and the
-          # engine processes visible here. Never fails the step itself.
-          # From the guest clone, like every sibling step: `wsl -- bash <file>`
-          # gets no --cd, so a bare relative path would resolve against whatever
-          # directory WSL maps the Windows step's cwd to, and `|| true` would
-          # hide a miss.
-          (cd /root/work/rocm-cli && bash scripts/reclaim-gpu.sh --report-holders) || true
-          exit 1
-          # This body runs under a bare `bash <file>`: Invoke-WslBash.ps1 adds
-          # `-eo pipefail` only when passed `-PipeFail`, which this step does
-          # not — so there is no `-e` here either. Three other steps in this job
-          # do opt in (two via `-PipeFail`, the clone via `set -eo pipefail`).
-          # The other preflight blocks are plain `run:` steps, which GitHub runs
-          # as `bash -e {0}`: `-e`, but — unlike an explicit `shell: bash` — no
-          # pipefail. Under none of the three does this script lean on the
-          # shell; its own empty-value guard (`[ -z "$total" ] || [ -z "$used" ]`)
-          # is what keeps unrecognized `rocm-smi` output retrying rather than
-          # aborting the step.
-          '@
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # Bootstrap rustup with --no-modify-path so it never writes $HOME/.profile.
-      # rust-toolchain.toml pins the exact toolchain, installed on first cargo
-      # use. Idempotent. Every later step that needs cargo puts
-      # $HOME/.cargo/bin on PATH itself — each `wsl.exe` invocation is a fresh
-      # non-login shell, so a PATH change here would not carry over anyway,
-      # and --no-modify-path deliberately skips profile-file mutation.
-      - name: Ensure Rust toolchain
-        shell: powershell
-        run: |
-          # See .github/scripts/Invoke-WslBash.ps1.
-          & "$env:GITHUB_WORKSPACE\.github\scripts\Invoke-WslBash.ps1" -PipeFail -Script @'
-          if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
-              | sh -s -- -y --no-modify-path --default-toolchain none
-          fi
-          '@
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run E2E tests on Strix Halo WSL2
-        shell: powershell
-        run: |
-          # See .github/scripts/Invoke-WslBash.ps1.
-          # Forward the job-level E2E_* env vars into the guest: `wsl.exe`
-          # does not share the calling process's environment unless a
-          # variable is named in WSLENV.
-          $env:WSLENV = 'E2E_EXPECT_GPU:E2E_SERVE_TIMEOUT_SECS:E2E_TUI_TIMEOUT_SECS:E2E_INCLUDE_NIGHTLY:E2E_MERGE_QUEUE:ROCM_CLI_RELEASE_REF:MATRIX_SDK_VERSION:E2E_RELEASE_PINS:GITHUB_EVENT_INPUTS_NAME_FILTER'
-          & "$env:GITHUB_WORKSPACE\.github\scripts\Invoke-WslBash.ps1" -PipeFail -Script @'
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cd /root/work/rocm-cli
-
-          # No RUNNER_WORKSPACE inside a WSL guest; use a sibling scratch dir
-          # under the same /root/work parent as the checkout, same role the
-          # real RUNNER_WORKSPACE plays for the native lanes. This lane is
-          # cold every job regardless (the distro itself is destroyed after),
-          # matching how the native pool lanes already treat RUNNER_WORKSPACE
-          # as fresh per job.
-          export CARGO_TARGET_DIR="/root/work/e2e-target"
-          export E2E_SHARED_CACHE_DIR="/root/work/e2e-shared"
-          # Share ONE installed managed runtime across serve/chat scenarios and
-          # PRE-WARM it in place (mirrors e2e-gpu-strix-ubuntu). Required for
-          # correctness, not speed: `install sdk` bakes ABSOLUTE paths into the
-          # runtime manifest, so installing into a per-scenario temp dir leaves
-          # every later serve pointing at a deleted install root.
-          prewarm="/root/work/e2e-prewarm-multi-arch-v2"
-          export E2E_SHARED_RUNTIMES_DIR="$prewarm/data/runtimes"
-
-          # Build the rocm and rocmd binaries once; reuse them for pre-warm + suite.
-          # See the e2e-gpu-strix-ubuntu lane for why the e2e-test-hooks feature is the
-          # floor a pre-built binary must carry (xtask builds a superset).
-          cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
-          export ROCM_CLI_BINARY="$CARGO_TARGET_DIR/release/rocm"
-          export ROCM_CLI_ROCMD_BINARY="$CARGO_TARGET_DIR/release/rocmd"
-
-          # Pre-warm once, serially, in place (no mv/symlink), and refresh it when
-          # the channel index has moved on — the tree is a cache, not a one-shot.
-          # See the e2e-gpu-strix-ubuntu lane and `xtask e2e-prewarm` for why the old
-          # existence-only guard froze this lane on its first runtime (EAI-8057).
-          HF_HOME="$E2E_SHARED_CACHE_DIR/huggingface" \
-            cargo xtask e2e-prewarm --channel release --prewarm-dir "$prewarm" \
-              --release-label "${MATRIX_SDK_VERSION}"
-
-          # Optional scenario-name filter for a scoped manual dispatch.
-          NAME_FILTER="${GITHUB_EVENT_INPUTS_NAME_FILTER}"
-          if [ -n "$NAME_FILTER" ]; then
-            echo "name filter active: $NAME_FILTER"
-            cargo xtask e2e -- --name "$NAME_FILTER"
-          else
-            cargo xtask e2e
-          fi
-          '@
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        env:
-          MATRIX_SDK_VERSION: ${{ matrix.sdk_version }}
-          E2E_RELEASE_PINS: ${{ needs.changes.outputs.sdk_pins }}
-          GITHUB_EVENT_INPUTS_NAME_FILTER: ${{ github.event.inputs.name_filter }}
-
-      # actions/upload-artifact runs on the Windows host, not inside the WSL
-      # guest, so the results need copying out first. Best-effort: `if:
-      # always()` so a failed suite above still gets its partial results
-      # copied for the upload step to publish.
-      - name: Copy E2E results out of the WSL guest
-        if: always()
-        shell: powershell
-        run: |
-          # See .github/scripts/Invoke-WslBash.ps1.
-          # wslpath strips backslashes from Windows path args regardless of
-          # quoting on this pool (see Invoke-WslBash.ps1); build /mnt/<drive> by hand.
-          $wsDrive = $env:GITHUB_WORKSPACE.Substring(0, 1).ToLower()
-          $winPath = "/mnt/$wsDrive" + $env:GITHUB_WORKSPACE.Substring(2).Replace('\', '/')
-          $script = @"
-          mkdir -p '$winPath/tests/e2e-cucumber/results'
-          if [ -d /root/work/rocm-cli/tests/e2e-cucumber/results ]; then
-            cp -a /root/work/rocm-cli/tests/e2e-cucumber/results/. '$winPath/tests/e2e-cucumber/results/'
-          fi
-          "@
-          & "$env:GITHUB_WORKSPACE\.github\scripts\Invoke-WslBash.ps1" -Script $script
-          # Best-effort per the step name: an earlier failure (e.g. the distro
-          # itself never came up) already failed the job through its own step,
-          # so this one must not also report red on the resulting "no such
-          # distribution" from the commands above. Still warn so a copy that
-          # failed for its own reason isn't silently indistinguishable from a
-          # clean run with an empty results dir -- the upload step below only
-          # catches that downstream, as a missing artifact.
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::warning::copy-out of E2E results exited $LASTEXITCODE (best-effort, not fatal)"
-          }
-          exit 0
-
-      # Three literal-named conditional steps rather than one templated `name:`
-      # — see e2e-gpu-strix-ubuntu's upload-step comment for why. `if-no-files-found: error`
-      # on all three: the copy-out step above is deliberately best-effort (it
-      # must not report red just because an earlier step already failed the
-      # job), so this is the only place left to catch a copy that failed for
-      # its own reason: default `warn` would upload nothing, and the
-      # consolidated report's `discover()` (xtask/src/e2e_report.rs) simply
-      # omits any platform with no report.json rather than flagging it, so the
-      # lane would silently vanish from the report instead of showing as a
-      # failure. Only the WSL lanes need this: every other lane writes
-      # report.json directly in-job, with no extra guest-to-host copy step
-      # that can fail on its own.
-      - name: Upload E2E report (current)
-        if: always() && matrix.sdk_version == 'current'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-strix-wsl-report
-          path: tests/e2e-cucumber/results/
-          if-no-files-found: error
-
-      - name: Upload E2E report (n-1)
-        if: always() && matrix.sdk_version == 'n-1'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-strix-wsl-n-1-report
-          path: tests/e2e-cucumber/results/
-          if-no-files-found: error
-
-      - name: Upload E2E report (n-2)
-        if: always() && matrix.sdk_version == 'n-2'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-gpu-strix-wsl-n-2-report
-          path: tests/e2e-cucumber/results/
-          if-no-files-found: error
 
   # Consolidate this workflow's self-hosted platform reports into one GPU-side
   # cross-platform grid (Summary + merged HTML). Distinct name from ci.yml's
@@ -1652,10 +560,7 @@ jobs:
       actions: read
     needs:
       - changes
-      - e2e-gpu-queue
-      - e2e-gpu-strix-ubuntu
-      - e2e-gpu-strix-windows
-      - e2e-wsl
+      - e2e-gpu-r9700-windows
     # Gate on `serve`: every lane this report consolidates (the GPU jobs) is now
     # serve-gated, so a serve-only change runs them and their report must still be
     # produced. `changes` forces `serve` on for a dispatch; the dispatch clause
@@ -1703,8 +608,8 @@ jobs:
       # no row and no FAIL. On a `continue-on-error` lane nothing else is red
       # either. So check it here: every lane that ran (any `needs` result but
       # `skipped`) must have uploaded its report
-      # artifact. The gfx942 lane (the queue's MI325X) is not in this list: the
-      # step after this one decides it. This reads the run's
+      # artifact. (Fork: upstream's gfx942 queue-lane gate step that followed
+      # this one is removed along with that lane.) This reads the run's
       # artifact list rather than e2e-artifacts/, because download-artifact
       # flattens a single match into the root and loses its name. The list also
       # holds earlier attempts' artifacts, so a re-run that uploads nothing can
@@ -1726,9 +631,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
           LANE_REPORTS: |
-            e2e-gpu-strix-ubuntu=e2e-gpu-strix-ubuntu-release-report,e2e-gpu-strix-ubuntu-nightly-report
-            e2e-gpu-strix-windows=e2e-gpu-strix-windows-report
-            e2e-wsl=e2e-gpu-strix-wsl-report
+            e2e-gpu-r9700-windows=e2e-gpu-r9700-windows-report
         run: |
           uploaded=$(gh api --paginate \
             "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
@@ -1754,35 +657,6 @@ jobs:
             done
           done <<<"$LANE_REPORTS"
           exit "$missing"
-
-      # The gfx942 lane is not in LANE_REPORTS above: on a pull request gfx942 is
-      # met by the queue lane (`e2e-gpu-queue`) alone.
-      # .github/scripts/gfx942-gate.sh holds the rule: gfx942 counts as passed
-      # only when the lane passed WITH an exported report; a lane that was
-      # cancelled or skipped is absent, and a skipped lane is never a pass, so
-      # the check fails until the lane has run. Required only of a pull request
-      # the queue lane takes (same repository, not dependabot, `serve` true),
-      # the pull request conditions of `e2e-gpu-queue`'s own `if`; of a push or a
-      # dispatch the lane runs too, but its skip (the branch moved on) is not a
-      # failure, and a lane that ran without a report is the only one. A fork's
-      # pull request has no gfx942 lane at all.
-      - name: Check the gfx942 requirement (queue lane)
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GFX942_REQUIRED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
-          QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}
-          QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}
-          QUEUE_ARTIFACT: e2e-gpu-report
-        run: |
-          ARTIFACTS=$(gh api --paginate \
-            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
-            --jq '.artifacts[].name') || {
-            echo "::error::could not list this run's artifacts, so the gfx942 lane was not checked"
-            exit 1
-          }
-          export ARTIFACTS
-          bash .github/scripts/gfx942-gate.sh
 
       - name: Upload consolidated report
         if: always()
