@@ -238,6 +238,8 @@ pub(crate) fn gfx_target_from_amd_pci_device_id(device_id: &str) -> Option<&'sta
         "1114" => Some("gfx1152"),
         // Navi 48: Radeon RX 9070 / 9070 XT / 9070 GRE.
         "7550" => Some("gfx1201"),
+        // Navi 48: Radeon AI PRO R9700S.
+        "7551" => Some("gfx1201"),
         _ => None,
     }
 }
@@ -263,6 +265,10 @@ const AMD_MARKETING_GFX_TARGETS: &[AmdMarketingGfxTarget] = &[
     // RDNA4 discrete.
     AmdMarketingGfxTarget {
         pattern: "ai pro r9700",
+        gfx_target: "gfx1201",
+    },
+    AmdMarketingGfxTarget {
+        pattern: "ai pro r9700s",
         gfx_target: "gfx1201",
     },
     AmdMarketingGfxTarget {
